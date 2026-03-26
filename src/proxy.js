@@ -1,8 +1,16 @@
 import { createServer } from 'http';
 import { request as httpsRequest } from 'https';
+import { appendFileSync } from 'fs';
+import { homedir } from 'os';
+import { join } from 'path';
 import { countTokens } from './counter.js';
 import { showConfirmDialog } from './display.js';
 import { addEstimate, addActual, estimateOutputTokens, getSession } from './session.js';
+
+const LOG_FILE = join(homedir(), '.cc-guard.log');
+function appendLog(line) {
+  try { appendFileSync(LOG_FILE, line + '\n', 'utf8'); } catch { /* non-fatal */ }
+}
 
 const ANTHROPIC_HOST = 'api.anthropic.com';
 
@@ -13,6 +21,10 @@ export function createProxyServer(config) {
       bodyChunks.push(chunk);
     }
     const rawBody = Buffer.concat(bodyChunks);
+
+    // Log every incoming request so we can verify traffic is reaching the proxy
+    const ts = new Date().toISOString().replace('T', ' ').slice(0, 19);
+    appendLog(`[${ts}] → ${req.method} ${req.url}`);
 
     if (req.method === 'POST' && req.url === '/v1/messages') {
       await handleMessagesRequest(req, res, rawBody, config);

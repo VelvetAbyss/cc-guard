@@ -138,9 +138,33 @@ program
       server.on('error', reject);
     });
 
-    // Spawn the child command with the proxy env var injected
+    // When targeting the `claude` CLI:
+    // Claude Pro (OAuth) routes requests through the desktop Claude.app via IPC,
+    // bypassing ANTHROPIC_BASE_URL entirely. The --bare flag forces claude to use
+    // ANTHROPIC_API_KEY directly and make HTTP calls we can intercept.
     const [cmd2, ...cmdRest] = cmdArgs;
-    const child = spawn(cmd2, cmdRest, {
+    const isClaude = cmd2 === 'claude' || cmd2.endsWith('/claude');
+
+    if (isClaude && !process.env.ANTHROPIC_API_KEY) {
+      console.error('');
+      console.error('cc-guard: ⚠  ANTHROPIC_API_KEY is not set.');
+      console.error('');
+      console.error('  Claude Pro (OAuth) routes API calls through the Claude.app desktop');
+      console.error('  application via IPC — cc-guard cannot intercept that traffic.');
+      console.error('');
+      console.error('  To use cc-guard, set your Anthropic API key first:');
+      console.error('    export ANTHROPIC_API_KEY=sk-ant-...');
+      console.error('');
+      console.error('  Get a key at: https://console.anthropic.com/settings/keys');
+      console.error('');
+      server.close();
+      process.exit(1);
+    }
+
+    // Add --bare to claude so it uses ANTHROPIC_API_KEY directly (not OAuth/Claude.app)
+    const finalArgs = isClaude ? ['--bare', ...cmdRest] : cmdRest;
+
+    const child = spawn(cmd2, finalArgs, {
       stdio: 'inherit',
       env: {
         ...process.env,
