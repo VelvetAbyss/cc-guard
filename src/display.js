@@ -3,18 +3,17 @@ import { homedir } from 'os';
 import { join } from 'path';
 import { execSync } from 'child_process';
 
-// Pricing in USD per million tokens
+// Pricing: USD per million tokens
 const PRICING = {
-  'claude-opus-4-5':     { input: 15,  output: 75  },
-  'claude-opus-4-6':     { input: 15,  output: 75  },
-  'claude-sonnet-4-5':   { input: 3,   output: 15  },
-  'claude-sonnet-4-6':   { input: 3,   output: 15  },
-  'claude-haiku-4-5':    { input: 0.8, output: 4   },
-  'claude-3-5-sonnet':   { input: 3,   output: 15  },
-  'claude-3-5-haiku':    { input: 0.8, output: 4   },
-  'claude-3-opus':       { input: 15,  output: 75  },
+  'claude-opus-4-5':   { input: 15,  output: 75  },
+  'claude-opus-4-6':   { input: 15,  output: 75  },
+  'claude-sonnet-4-5': { input: 3,   output: 15  },
+  'claude-sonnet-4-6': { input: 3,   output: 15  },
+  'claude-haiku-4-5':  { input: 0.8, output: 4   },
+  'claude-3-5-sonnet': { input: 3,   output: 15  },
+  'claude-3-5-haiku':  { input: 0.8, output: 4   },
+  'claude-3-opus':     { input: 15,  output: 75  },
 };
-
 const FALLBACK_PRICING = { input: 3, output: 15 };
 const LOG_FILE = join(homedir(), '.cc-guard.log');
 
@@ -27,69 +26,74 @@ export function getPricing(model, customPricing = {}) {
 }
 
 function log(line) {
-  try {
-    appendFileSync(LOG_FILE, line + '\n', 'utf8');
-  } catch { /* non-fatal */ }
+  try { appendFileSync(LOG_FILE, line + '\n', 'utf8'); } catch { /* non-fatal */ }
 }
 
 /**
- * Show a macOS system notification. Non-blocking.
- * Works even when Claude Code TUI owns the terminal.
+ * Show a blocking native macOS dialog with token preview.
+ * User must click "发送" or "取消" before the request proceeds.
+ *
+ * @param {object} opts
+ * @param {number}  opts.inputTokens       - Exact count from count_tokens API
+ * @param {number}  opts.estOutputTokens   - Estimated output (from session avg or heuristic)
+ * @param {number}  opts.maxTokens         - max_tokens from the request payload
+ * @param {string}  opts.model
+ * @param {number}  opts.callNumber        - This call's sequence number in the session
+ * @param {number}  opts.sessionInputTotal - Running session input token total
+ * @param {object}  opts.config
+ * @returns {Promise<boolean>} true = proceed, false = cancel
  */
-function notify(title, message) {
-  const safe = (s) => s.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-  try {
-    execSync(
-      `osascript -e 'display notification "${safe(message)}" with title "${safe(title)}"'`,
-      { stdio: 'ignore', timeout: 3000 }
-    );
-  } catch { /* non-fatal if osascript unavailable */ }
-}
-
-/**
- * Show a macOS dialog and wait for user click. Blocking.
- * Returns true if user clicked "继续", false if "取消".
- */
-function dialog(message) {
-  const safe = (s) => s.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-  try {
-    execSync(
-      `osascript -e 'display dialog "${safe(message)}" buttons {"取消", "继续"} default button "继续" with icon caution'`,
-      { stdio: 'ignore', timeout: 30000 }
-    );
-    return true; // clicked 继续
-  } catch {
-    return false; // clicked 取消 or timed out
-  }
-}
-
-export async function displayAndMaybeGate({ inputTokens, model, sessionCallCount, sessionTotalTokens, config }) {
+export async function showConfirmDialog({
+  inputTokens,
+  estOutputTokens,
+  maxTokens,
+  model,
+  callNumber,
+  sessionInputTotal,
+  config,
+}) {
   const pricing = getPricing(model, config.pricing || {});
-  const estimatedCost = (inputTokens / 1_000_000) * pricing.input;
+  const inputCost  = (inputTokens     / 1_000_000) * pricing.input;
+  const outputCost = (estOutputTokens / 1_000_000) * pricing.output;
+  const totalCost  = inputCost + outputCost;
   const ts = new Date().toISOString().replace('T', ' ').slice(0, 19);
-  const threshold = config.threshold ?? 50000;
-  const gate = config.gate !== false;
 
-  // Always log to file
-  const logLine = `[${ts}] call #${sessionCallCount} | ${model} | ${inputTokens.toLocaleString()} tokens | $${estimatedCost.toFixed(5)} | session total: ${sessionTotalTokens.toLocaleString()}`;
-  log(logLine);
+  // Format numbers for display
+  const fmt    = (n) => n.toLocaleString('en-US');
+  const fmtUSD = (n) => '$' + n.toFixed(5);
 
-  // Build notification message
-  const costStr = config.showCostEstimate !== false ? ` | $${estimatedCost.toFixed(5)}` : '';
-  const notifMsg = `${inputTokens.toLocaleString()} tokens${costStr} | call #${sessionCallCount}, session total ${sessionTotalTokens.toLocaleString()}`;
-  notify(`cc-guard · ${model}`, notifMsg);
+  // Build the dialog message (plain text, osascript doesn't support ANSI)
+  const lines = [
+    `模型: ${model}`,
+    `时间: ${ts}`,
+    '─────────────────────────────────────',
+    `Input tokens  : ${fmt(inputTokens)}  (精确值)`,
+    `Output 上限   : ${fmt(maxTokens)}  (max_tokens)`,
+    `Output 预估   : ~${fmt(estOutputTokens)}  (session 均值)`,
+    '─────────────────────────────────────',
+    `Input 费用    : ${fmtUSD(inputCost)}`,
+    `Output 预估费 : ~${fmtUSD(outputCost)}`,
+    `预计总费用    : ~${fmtUSD(totalCost)}`,
+    '─────────────────────────────────────',
+    `本次 call #${callNumber}  |  session input 累计: ${fmt(sessionInputTotal)} tokens`,
+  ];
+  const message = lines.join('\\n');
 
-  // Gate: show a blocking native dialog when over threshold
-  if (gate && inputTokens > threshold) {
-    const dialogMsg = `⚠ 本次请求超过阈值\\n\\n模型: ${model}\\nInput tokens: ${inputTokens.toLocaleString()}\\n预估费用: $${estimatedCost.toFixed(5)}\\n阈值: ${threshold.toLocaleString()} tokens\\n\\n是否继续发送？`;
-    log(`[${ts}] ⚠ over threshold (${inputTokens} > ${threshold}), waiting for user confirmation`);
-    const proceed = dialog(dialogMsg);
-    if (!proceed) {
-      log(`[${ts}] ✗ blocked by user`);
-      return false;
-    }
-    log(`[${ts}] ✓ user confirmed, proceeding`);
+  // Log to file
+  log(`[${ts}] call #${callNumber} | ${model} | input: ${fmt(inputTokens)} | est.output: ~${fmt(estOutputTokens)} | ~${fmtUSD(totalCost)}`);
+
+  // Show blocking native dialog — waits for user click
+  const safe = (s) => s.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+  try {
+    execSync(
+      `osascript -e 'display dialog "${safe(message)}" buttons {"取消", "发送"} default button "发送" cancel button "取消" with title "cc-guard — 发送前预览"'`,
+      { stdio: 'ignore', timeout: 120000 }  // 2-minute timeout
+    );
+    log(`[${ts}] ✓ user confirmed`);
+    return true;
+  } catch {
+    // User clicked 取消, or dialog timed out
+    log(`[${ts}] ✗ user cancelled`);
+    return false;
   }
-
-  return true;
 }
