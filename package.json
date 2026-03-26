@@ -1,0 +1,14 @@
+{
+  "name": "cc-guard",
+  "version": "0.1.0",
+  "description": "Token usage estimator proxy for Claude Code — see costs before they happen",
+  "type": "module",
+  "bin": { "cc-guard": "./bin/cc-guard.js" },
+  "keywords": ["claude", "anthropic", "token", "proxy", "claude-code", "cost"],
+  "license": "MIT",
+  "engines": { "node": ">=18" },
+  "dependencies": {
+    "chalk": "^5.3.0",
+    "commander": "^12.1.0"
+  }
+}
