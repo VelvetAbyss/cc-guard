@@ -1,5 +1,8 @@
 import chalk from 'chalk';
 import { createInterface } from 'readline';
+import { appendFileSync } from 'fs';
+import { homedir } from 'os';
+import { join } from 'path';
 
 // Pricing in USD per million tokens
 const PRICING = {
@@ -14,29 +17,42 @@ const PRICING = {
 };
 
 const FALLBACK_PRICING = { input: 3, output: 15 };
+const LOG_FILE = join(homedir(), '.cc-guard.log');
 
 export function getPricing(model, customPricing = {}) {
   if (customPricing[model]) return customPricing[model];
-  // Match by prefix in case model has a date suffix
   for (const [key, val] of Object.entries(PRICING)) {
     if (model && model.startsWith(key)) return val;
   }
   return FALLBACK_PRICING;
 }
 
+/**
+ * Write to stderr so Claude Code's TUI doesn't swallow it,
+ * and append to ~/.cc-guard.log for persistent record.
+ */
+function eprint(line) {
+  process.stderr.write(line + '\n');
+  try {
+    appendFileSync(LOG_FILE, line + '\n', 'utf8');
+  } catch { /* non-fatal */ }
+}
+
 export function displayRequest({ inputTokens, model, sessionCallCount, sessionTotalTokens, config }) {
   const pricing = getPricing(model, config.pricing || {});
   const estimatedCost = (inputTokens / 1_000_000) * pricing.input;
+  const ts = new Date().toISOString().replace('T', ' ').slice(0, 19);
 
-  console.log('');
-  console.log(chalk.bold.blue('┌─ cc-guard ──────────────────────────────────────'));
-  console.log(chalk.blue('│') + ` Input tokens : ${chalk.bold(inputTokens.toLocaleString())}`);
+  eprint('');
+  eprint(chalk.bold.blue('┌─ cc-guard ──────────────────────────────────────'));
+  eprint(chalk.blue('│') + ` Input tokens : ${chalk.bold(inputTokens.toLocaleString())}`);
   if (config.showCostEstimate !== false) {
-    console.log(chalk.blue('│') + ` Est. cost    : ${chalk.yellow('$' + estimatedCost.toFixed(5))}`);
+    eprint(chalk.blue('│') + ` Est. cost    : ${chalk.yellow('$' + estimatedCost.toFixed(5))}`);
   }
-  console.log(chalk.blue('│') + ` Model        : ${chalk.cyan(model || 'unknown')}`);
-  console.log(chalk.blue('│') + ` Session      : call #${sessionCallCount} | total ${sessionTotalTokens.toLocaleString()} tokens`);
-  console.log(chalk.bold.blue('└─────────────────────────────────────────────────'));
+  eprint(chalk.blue('│') + ` Model        : ${chalk.cyan(model || 'unknown')}`);
+  eprint(chalk.blue('│') + ` Session      : call #${sessionCallCount} | total ${sessionTotalTokens.toLocaleString()} tokens`);
+  eprint(chalk.blue('│') + ` Time         : ${ts}`);
+  eprint(chalk.bold.blue('└─────────────────────────────────────────────────'));
 }
 
 export async function displayAndMaybeGate({ inputTokens, model, sessionCallCount, sessionTotalTokens, config }) {
@@ -46,23 +62,26 @@ export async function displayAndMaybeGate({ inputTokens, model, sessionCallCount
   const gate = config.gate !== false;
 
   if (gate && inputTokens > threshold) {
-    const answer = await promptUser(
-      chalk.yellow(`⚠  超过阈值 ${threshold.toLocaleString()} tokens，是否继续？`) + chalk.dim(' [y/N] ')
-    );
+    eprint(chalk.yellow(`⚠  超过阈值 ${threshold.toLocaleString()} tokens，是否继续？`) + chalk.dim(' [y/N] '));
+    const answer = await promptUser();
     if (!answer.toLowerCase().startsWith('y')) {
-      return false; // blocked
+      eprint(chalk.red('✗  已阻断请求'));
+      return false;
     }
   }
 
-  return true; // proceed
+  return true;
 }
 
-function promptUser(question) {
+function promptUser() {
   return new Promise((resolve) => {
-    const rl = createInterface({ input: process.stdin, output: process.stdout });
-    rl.question(question, (answer) => {
+    // Write prompt to stderr, read answer from stdin
+    process.stderr.write(chalk.dim('> '));
+    const rl = createInterface({ input: process.stdin, output: process.stderr, terminal: false });
+    rl.once('line', (line) => {
       rl.close();
-      resolve(answer);
+      resolve(line);
     });
+    rl.once('close', () => resolve(''));
   });
 }
