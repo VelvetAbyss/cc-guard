@@ -1,8 +1,7 @@
-import chalk from 'chalk';
-import { createInterface } from 'readline';
 import { appendFileSync } from 'fs';
 import { homedir } from 'os';
 import { join } from 'path';
+import { execSync } from 'child_process';
 
 // Pricing in USD per million tokens
 const PRICING = {
@@ -27,61 +26,70 @@ export function getPricing(model, customPricing = {}) {
   return FALLBACK_PRICING;
 }
 
-/**
- * Write to stderr so Claude Code's TUI doesn't swallow it,
- * and append to ~/.cc-guard.log for persistent record.
- */
-function eprint(line) {
-  process.stderr.write(line + '\n');
+function log(line) {
   try {
     appendFileSync(LOG_FILE, line + '\n', 'utf8');
   } catch { /* non-fatal */ }
 }
 
-export function displayRequest({ inputTokens, model, sessionCallCount, sessionTotalTokens, config }) {
-  const pricing = getPricing(model, config.pricing || {});
-  const estimatedCost = (inputTokens / 1_000_000) * pricing.input;
-  const ts = new Date().toISOString().replace('T', ' ').slice(0, 19);
+/**
+ * Show a macOS system notification. Non-blocking.
+ * Works even when Claude Code TUI owns the terminal.
+ */
+function notify(title, message) {
+  const safe = (s) => s.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+  try {
+    execSync(
+      `osascript -e 'display notification "${safe(message)}" with title "${safe(title)}"'`,
+      { stdio: 'ignore', timeout: 3000 }
+    );
+  } catch { /* non-fatal if osascript unavailable */ }
+}
 
-  eprint('');
-  eprint(chalk.bold.blue('┌─ cc-guard ──────────────────────────────────────'));
-  eprint(chalk.blue('│') + ` Input tokens : ${chalk.bold(inputTokens.toLocaleString())}`);
-  if (config.showCostEstimate !== false) {
-    eprint(chalk.blue('│') + ` Est. cost    : ${chalk.yellow('$' + estimatedCost.toFixed(5))}`);
+/**
+ * Show a macOS dialog and wait for user click. Blocking.
+ * Returns true if user clicked "继续", false if "取消".
+ */
+function dialog(message) {
+  const safe = (s) => s.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+  try {
+    execSync(
+      `osascript -e 'display dialog "${safe(message)}" buttons {"取消", "继续"} default button "继续" with icon caution'`,
+      { stdio: 'ignore', timeout: 30000 }
+    );
+    return true; // clicked 继续
+  } catch {
+    return false; // clicked 取消 or timed out
   }
-  eprint(chalk.blue('│') + ` Model        : ${chalk.cyan(model || 'unknown')}`);
-  eprint(chalk.blue('│') + ` Session      : call #${sessionCallCount} | total ${sessionTotalTokens.toLocaleString()} tokens`);
-  eprint(chalk.blue('│') + ` Time         : ${ts}`);
-  eprint(chalk.bold.blue('└─────────────────────────────────────────────────'));
 }
 
 export async function displayAndMaybeGate({ inputTokens, model, sessionCallCount, sessionTotalTokens, config }) {
-  displayRequest({ inputTokens, model, sessionCallCount, sessionTotalTokens, config });
-
+  const pricing = getPricing(model, config.pricing || {});
+  const estimatedCost = (inputTokens / 1_000_000) * pricing.input;
+  const ts = new Date().toISOString().replace('T', ' ').slice(0, 19);
   const threshold = config.threshold ?? 50000;
   const gate = config.gate !== false;
 
+  // Always log to file
+  const logLine = `[${ts}] call #${sessionCallCount} | ${model} | ${inputTokens.toLocaleString()} tokens | $${estimatedCost.toFixed(5)} | session total: ${sessionTotalTokens.toLocaleString()}`;
+  log(logLine);
+
+  // Build notification message
+  const costStr = config.showCostEstimate !== false ? ` | $${estimatedCost.toFixed(5)}` : '';
+  const notifMsg = `${inputTokens.toLocaleString()} tokens${costStr} | call #${sessionCallCount}, session total ${sessionTotalTokens.toLocaleString()}`;
+  notify(`cc-guard · ${model}`, notifMsg);
+
+  // Gate: show a blocking native dialog when over threshold
   if (gate && inputTokens > threshold) {
-    eprint(chalk.yellow(`⚠  超过阈值 ${threshold.toLocaleString()} tokens，是否继续？`) + chalk.dim(' [y/N] '));
-    const answer = await promptUser();
-    if (!answer.toLowerCase().startsWith('y')) {
-      eprint(chalk.red('✗  已阻断请求'));
+    const dialogMsg = `⚠ 本次请求超过阈值\\n\\n模型: ${model}\\nInput tokens: ${inputTokens.toLocaleString()}\\n预估费用: $${estimatedCost.toFixed(5)}\\n阈值: ${threshold.toLocaleString()} tokens\\n\\n是否继续发送？`;
+    log(`[${ts}] ⚠ over threshold (${inputTokens} > ${threshold}), waiting for user confirmation`);
+    const proceed = dialog(dialogMsg);
+    if (!proceed) {
+      log(`[${ts}] ✗ blocked by user`);
       return false;
     }
+    log(`[${ts}] ✓ user confirmed, proceeding`);
   }
 
   return true;
-}
-
-function promptUser() {
-  return new Promise((resolve) => {
-    // Write prompt to stderr, read answer from stdin
-    process.stderr.write(chalk.dim('> '));
-    const rl = createInterface({ input: process.stdin, output: process.stderr, terminal: false });
-    rl.once('line', (line) => {
-      rl.close();
-      resolve(line);
-    });
-    rl.once('close', () => resolve(''));
-  });
 }
